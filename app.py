@@ -161,7 +161,7 @@ if uploaded_file:
 
                 bcm_mapping_col_idx = find_bcm_zn_mapping_col_idx(bcm_df)
 
-                bcm_df['BCM_Article_Clean'] = bcm_df[bcm_article_col].astype(str).str.strip()
+                bcm_df['BCM_Article_Clean'] = bcm_df[bcm_article_col].astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
                 bcm_df['Display_Article'] = bcm_df['BCM_Article_Clean']
 
                 missing_mapping_df = pd.DataFrame(columns=['BCM FG', 'AltItemGroup', 'Missing_ZN_Mapping'])
@@ -188,7 +188,7 @@ if uploaded_file:
                 bcm_map['Match_Key'] = bcm_map['BCM FG'] + "_" + bcm_map['BCM_Article_Clean'] + "_" + bcm_map['Rank'].astype(str)
 
                 zollner_prep = zollner_df.copy()
-                zollner_prep[zn_article_col] = zollner_prep[zn_article_col].astype(str).str.strip()
+                zollner_prep[zn_article_col] = zollner_prep[zn_article_col].astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
                 zollner_prep = zollner_prep.sort_values(by=['BCM FG', zn_article_col, zn_qty_col], ascending=[True, True, False])
                 zollner_prep['Rank'] = zollner_prep.groupby(['BCM FG', zn_article_col]).cumcount() + 1
                 zollner_prep['Match_Key'] = zollner_prep['BCM FG'] + "_" + zollner_prep[zn_article_col] + "_" + zollner_prep['Rank'].astype(str)
