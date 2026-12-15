@@ -1,3 +1,4 @@
+import re
 import pandas as pd
 import streamlit as st
 import io
@@ -59,6 +60,18 @@ st.markdown('<div class="sub-title">Automated Multi-BOM Analytics & Comparison S
 st.info("💡 **Getting Started:** Upload an Excel file containing 2 sheets named **BCM** and **ZN**")
 uploaded_file = st.file_uploader("📂 Upload BOM File (.xlsx)", type=["xlsx"])
 
+# --- Status names (แก้ชื่อสถานะที่นี่ที่เดียว) ---
+STATUS_MATCH = '✅ Match'
+STATUS_ZN_NOT_UPDATE = '⚠️ ZN BOM not update'
+STATUS_MISSING_MAPPING = '⚠️ Missing ZN Mapping'
+STATUS_QTY = '⚠️ Qty Mismatch'
+STATUS_DESIG = '⚠️ Desig Mismatch'
+STATUS_DESC = '⚠️ Desc Mismatch'
+STATUS_MISSING_BCM = '❌ Missing in BCM'
+STATUS_MISSING_ZN = '❌ Missing in ZN'
+
+DESC_SEP = ' | '  # ตัวคั่นรายการ description (ใช้ | เพราะ description มีเครื่องหมาย , ปนอยู่)
+
 # --- 4. Data Processing Logic ---
 if uploaded_file:
     try:
@@ -105,6 +118,13 @@ if uploaded_file:
             st.write(" ")
             st.write(" ")
             run_btn = st.button("🚀 Run Comparison", use_container_width=True, type="primary")
+
+        flag_desc = st.checkbox(
+            "🔤 ถือว่า Material Description ไม่ตรงกัน เป็นปัญหา (แสดงเป็น Status '⚠️ Desc Mismatch')",
+            value=False,
+            help="ปิดไว้ = เทียบ Description แสดงในคอลัมน์ Desc_Check อย่างเดียว ไม่เปลี่ยน Status "
+                 "(เพราะ ZN เขียน Description คนละภาษา/คนละรูปแบบกับ BCM จึงต่างกันค่อนข้างมาก)"
+        )
 
         if run_btn:
             with st.spinner("⚡ Comparing BOMs and Generating Executive Dashboard..."):
@@ -159,6 +179,17 @@ if uploaded_file:
                     st.error("❌ Could not identify required Article or Quantity columns.")
                     st.stop()
 
+                # --- Material Description columns ---
+                # BCM : 'Material description'
+                # ZN  : 'Material Description.1' (คำอธิบายของ component)
+                #       ส่วน 'Material Description' ตัวแรกในชีต ZN เป็นชื่อ FG จึงไม่ใช้
+                bcm_desc_col = next((c for c in bcm_df.columns if c.strip().lower() == 'material description'), None)
+                zn_desc_col = 'Material Description.1' if 'Material Description.1' in zollner_df.columns else \
+                    next((c for c in zollner_df.columns if c.strip().lower() == 'material description'), None)
+
+                bcm_df['BCM_Desc'] = bcm_df[bcm_desc_col].fillna('').astype(str).str.strip() if bcm_desc_col else ''
+                zollner_df['ZN_Desc'] = zollner_df[zn_desc_col].fillna('').astype(str).str.strip() if zn_desc_col else ''
+
                 bcm_mapping_col_idx = find_bcm_zn_mapping_col_idx(bcm_df)
 
                 bcm_df['BCM_Article_Clean'] = bcm_df[bcm_article_col].fillna('').astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
@@ -212,6 +243,14 @@ if uploaded_file:
                             items.add(s_val)
                     return ', '.join(sorted(items))
 
+                def clean_join_desc(series):
+                    items = set()
+                    for val in series.dropna():
+                        s_val = str(val).strip()
+                        if s_val and s_val.lower() not in ['nan', 'none']:
+                            items.add(s_val)
+                    return DESC_SEP.join(sorted(items))
+
                 def clean_designators(series):
                     items = set()
                     for val in series.dropna():
@@ -223,24 +262,31 @@ if uploaded_file:
                     return ', '.join(sorted(items))
 
                 bcm_grouped = bcm_df.groupby(['BCM FG', 'AltItemGroup'], as_index=False).agg({
-                    bcm_qty_col: 'max', 
-                    'Display_Article': clean_join_display, 
-                    'BCM_Article_Clean': clean_join,   
+                    bcm_qty_col: 'max',
+                    'Display_Article': clean_join_display,
+                    'BCM_Article_Clean': clean_join,
+                    'BCM_Desc': clean_join_desc,
                     'Designator': clean_designators if 'Designator' in bcm_df.columns else lambda x: ''
                 })
-                bcm_grouped.rename(columns={bcm_qty_col: 'Qty_BCM', 'Designator': 'BCM_Designator'}, inplace=True)
+                bcm_grouped.rename(columns={bcm_qty_col: 'Qty_BCM', 'Designator': 'BCM_Designator', 'BCM_Desc': 'BCM_Material_Desc'}, inplace=True)
 
                 zn_comp_col = 'ZN art.' if 'ZN art.' in zollner_df.columns else ('Component' if 'Component' in zollner_df.columns else zn_article_col)
                 zollner_grouped = zollner_mapped.groupby(['BCM FG', 'AltItemGroup'], as_index=False).agg({
                     zn_qty_col: 'max',
                     zn_comp_col: clean_join,
+                    'ZN_Desc': clean_join_desc,
                     'Designator': clean_designators if 'Designator' in zollner_df.columns else lambda x: ''
                 })
-                zollner_grouped.rename(columns={zn_qty_col: 'Qty_Zollner', zn_comp_col: 'Zollner_Articles', 'Designator': 'Zollner_Designator'}, inplace=True)
+                zollner_grouped.rename(columns={zn_qty_col: 'Qty_Zollner', zn_comp_col: 'Zollner_Articles', 'Designator': 'Zollner_Designator', 'ZN_Desc': 'ZN_Material_Desc'}, inplace=True)
 
                 result_df = pd.merge(bcm_grouped, zollner_grouped, on=['BCM FG', 'AltItemGroup'], how='outer')
                 result_df = pd.merge(result_df, missing_mapping_df, on=['BCM FG', 'AltItemGroup'], how='left')
-                result_df.fillna({'Qty_BCM': 0, 'Qty_Zollner': 0, 'Missing_ZN_Mapping': '', 'BCM_Designator': '', 'Zollner_Designator': ''}, inplace=True)
+                result_df.fillna({
+                    'Qty_BCM': 0, 'Qty_Zollner': 0, 'Missing_ZN_Mapping': '',
+                    'BCM_Designator': '', 'Zollner_Designator': '',
+                    'BCM_Material_Desc': '', 'ZN_Material_Desc': '',
+                    'BCM_Article_Clean': '', 'Display_Article': ''
+                }, inplace=True)
 
                 result_df['Qty_BCM'] = pd.to_numeric(result_df['Qty_BCM'], errors='coerce').fillna(0).round(3)
                 result_df['Qty_Zollner'] = pd.to_numeric(result_df['Qty_Zollner'], errors='coerce').fillna(0).round(3)
@@ -249,33 +295,66 @@ if uploaded_file:
                     if pd.isna(desig_str): return set()
                     return set([x.strip() for x in str(desig_str).split(',') if x.strip() and x.strip().lower() not in ['nan', 'none']])
 
-                def get_status(row):
+                def parse_desc_list(desc_str):
+                    if pd.isna(desc_str): return []
+                    return [x.strip() for x in str(desc_str).split(DESC_SEP) if x.strip() and x.strip().lower() not in ['nan', 'none']]
+
+                def norm_desc(s):
+                    # เทียบแบบไม่สนตัวพิมพ์เล็ก/ใหญ่ ช่องว่าง และเครื่องหมายพิเศษ (เช่น # ² / -)
+                    return re.sub(r'[^A-Z0-9]', '', str(s).upper())
+
+                def desc_mismatch(row):
+                    """True เมื่อมี description ฝั่ง ZN ที่ไม่ตรงกับ description ใดๆ ของกลุ่มนี้ฝั่ง BCM"""
+                    b_list = parse_desc_list(row['BCM_Material_Desc'])
+                    z_list = parse_desc_list(row['ZN_Material_Desc'])
+                    if not b_list or not z_list:
+                        return False
+                    b_norm = {norm_desc(x) for x in b_list}
+                    return any(norm_desc(x) not in b_norm for x in z_list)
+
+                def zn_not_updated(row):
                     zn_art = str(row['Zollner_Articles']).strip().lower()
-                    if pd.isna(row['Zollner_Articles']) or zn_art == '' or zn_art in ['nan', 'none']:
-                        return '⚠️ ZN Article Blank'
+                    return pd.isna(row['Zollner_Articles']) or zn_art == '' or zn_art in ['nan', 'none']
+
+                def get_status(row):
+                    if zn_not_updated(row):
+                        return STATUS_ZN_NOT_UPDATE
                     if str(row.get('Missing_ZN_Mapping', '')).strip() != '':
-                        return '⚠️ Missing ZN Mapping'
-                    if row['Qty_BCM'] == 0: return '❌ Missing in BCM'
-                    if row['Qty_Zollner'] == 0: return '❌ Missing in ZN'
-                    if row['Qty_BCM'] != row['Qty_Zollner']: return '⚠️ Qty Mismatch'
+                        return STATUS_MISSING_MAPPING
 
                     b_desig = parse_desig_set(row['BCM_Designator'])
                     z_desig = parse_desig_set(row['Zollner_Designator'])
-                    if b_desig != z_desig and (b_desig or z_desig):
-                        return '⚠️ Desig Mismatch'
 
-                    return '✅ Match'
+                    if row['Qty_BCM'] == 0:
+                        # BCM qty = 0 แต่ไม่มี Designator ทั้งสองฝั่ง และ qty ไม่เท่ากัน -> ถือเป็น Qty Mismatch
+                        if not b_desig and not z_desig and row['Qty_BCM'] != row['Qty_Zollner']:
+                            return STATUS_QTY
+                        return STATUS_MISSING_BCM
+                    if row['Qty_Zollner'] == 0: return STATUS_MISSING_ZN
+                    if row['Qty_BCM'] != row['Qty_Zollner']: return STATUS_QTY
+
+                    if b_desig != z_desig and (b_desig or z_desig):
+                        return STATUS_DESIG
+
+                    if flag_desc and desc_mismatch(row):
+                        return STATUS_DESC
+
+                    return STATUS_MATCH
 
                 def get_remark(row):
                     remarks = []
-                    zn_art = str(row['Zollner_Articles']).strip().lower()
-                    if pd.isna(row['Zollner_Articles']) or zn_art == '' or zn_art in ['nan', 'none']:
-                        remarks.append('ZN did not provide an Article')
+                    if zn_not_updated(row):
+                        bcm_articles = str(row['BCM_Article_Clean']).strip()
+                        remarks.append(f'Missing adding BCM material: [{bcm_articles}]')
                     if str(row['Missing_ZN_Mapping']).strip() != '':
                         remarks.append(f'Missing ZN Mapping for BCM: [{row["Missing_ZN_Mapping"]}]')
 
                     b_desig = parse_desig_set(row['BCM_Designator'])
                     z_desig = parse_desig_set(row['Zollner_Designator'])
+
+                    if row['Qty_BCM'] == 0 and not zn_not_updated(row) and not b_desig and not z_desig and row['Qty_Zollner'] != 0:
+                        remarks.append('BCM Qty = 0')
+
                     if b_desig != z_desig and (b_desig or z_desig):
                         diff_bcm = z_desig - b_desig
                         diff_zn = b_desig - z_desig
@@ -286,30 +365,62 @@ if uploaded_file:
                             desig_msgs.append(f"Missing in ZN: {','.join(sorted(diff_zn))}")
                         remarks.append(f"Designator Mismatch ({' | '.join(desig_msgs)})")
 
+                    if flag_desc and desc_mismatch(row):
+                        b_txt = ' / '.join(parse_desc_list(row['BCM_Material_Desc']))
+                        z_txt = ' / '.join(parse_desc_list(row['ZN_Material_Desc']))
+                        remarks.append(f"Material Description Mismatch (BCM: {b_txt}; ZN: {z_txt})")
+
                     return ' | '.join(remarks)
 
                 result_df['Status'] = result_df.apply(get_status, axis=1)
                 result_df['Remark'] = result_df.apply(get_remark, axis=1)
 
+                def get_desc_check(row):
+                    if not parse_desc_list(row['BCM_Material_Desc']) or not parse_desc_list(row['ZN_Material_Desc']):
+                        return ''
+                    return '⚠️ Different' if desc_mismatch(row) else '✅ Same'
+
+                result_df['Desc_Check'] = result_df.apply(get_desc_check, axis=1)
+
                 def highlight_rows(row):
-                    if '⚠️' in str(row['Status']) or 'Missing ZN Mapping' in str(row['Remark']) or 'Designator Mismatch' in str(row['Remark']):
+                    if '⚠️' in str(row['Status']) or 'Missing ZN Mapping' in str(row['Remark']) or 'Designator Mismatch' in str(row['Remark']) or 'Description Mismatch' in str(row['Remark']):
                         return ['background-color: #ffcccc'] * len(row)
                     elif '❌' in str(row['Status']):
                         return ['background-color: #cce5ff'] * len(row)
                     else:
                         return [''] * len(row)
 
-                df_web = result_df[['BCM FG', 'AltItemGroup', 'BCM_Designator', 'Zollner_Designator', 'Display_Article', 'Zollner_Articles', 'Qty_BCM', 'Qty_Zollner', 'Status', 'Remark']].copy()
+                web_cols = ['BCM FG', 'AltItemGroup', 'BCM_Designator', 'Zollner_Designator', 'Display_Article', 'Zollner_Articles',
+                            'BCM_Material_Desc', 'ZN_Material_Desc', 'Desc_Check', 'Qty_BCM', 'Qty_Zollner', 'Status', 'Remark']
+                df_web = result_df[web_cols].copy()
                 df_web.rename(columns={'Display_Article': 'BCM_Articles'}, inplace=True)
 
-                df_excel = result_df[['BCM FG', 'AltItemGroup', 'BCM_Designator', 'Zollner_Designator', 'BCM_Article_Clean', 'Zollner_Articles', 'Qty_BCM', 'Qty_Zollner', 'Status', 'Remark']].copy()
+                excel_cols = ['BCM FG', 'AltItemGroup', 'BCM_Designator', 'Zollner_Designator', 'BCM_Article_Clean', 'Zollner_Articles',
+                              'BCM_Material_Desc', 'ZN_Material_Desc', 'Desc_Check', 'Qty_BCM', 'Qty_Zollner', 'Status', 'Remark']
+                df_excel = result_df[excel_cols].copy()
                 df_excel.rename(columns={'BCM_Article_Clean': 'BCM_Articles'}, inplace=True)
+
+                table_column_config = {
+                    "BCM FG": st.column_config.TextColumn("BCM FG", width="small"),
+                    "AltItemGroup": st.column_config.TextColumn("AltItemGroup", width="small"),
+                    "BCM_Designator": st.column_config.TextColumn("BCM_Designator", width="medium"),
+                    "Zollner_Designator": st.column_config.TextColumn("Zollner_Designator", width="medium"),
+                    "BCM_Articles": st.column_config.TextColumn("BCM_Articles", width="medium"),
+                    "Zollner_Articles": st.column_config.TextColumn("Zollner_Articles", width="medium"),
+                    "BCM_Material_Desc": st.column_config.TextColumn("BCM_Material_Desc", width="large"),
+                    "ZN_Material_Desc": st.column_config.TextColumn("ZN_Material_Desc", width="large"),
+                    "Desc_Check": st.column_config.TextColumn("Desc_Check", width="small"),
+                    "Qty_BCM": st.column_config.NumberColumn("Qty_BCM", width="small"),
+                    "Qty_Zollner": st.column_config.NumberColumn("Qty_Zollner", width="small"),
+                    "Status": st.column_config.TextColumn("Status", width="medium"),
+                    "Remark": st.column_config.TextColumn("Remark", width="large"),
+                }
 
                 # --- 5. Interactive Dashboard & Output UI ---
                 st.write("---")
 
                 total_groups = len(result_df)
-                perfect_match = len(result_df[(result_df['Status'] == '✅ Match') & (result_df['Remark'] == '')])
+                perfect_match = len(result_df[(result_df['Status'] == STATUS_MATCH) & (result_df['Remark'] == '')])
                 mismatches = len(result_df[result_df['Status'].str.contains('⚠️', na=False)])
                 critical_missing = len(result_df[result_df['Status'].str.contains('❌', na=False)])
 
@@ -333,11 +444,12 @@ if uploaded_file:
                     # 🌟 สร้างตารางสรุปยอดแยกตาม BCM FG แบบแนวนอน
                     fg_summary = result_df.groupby('BCM FG').agg(
                         Total_Items=('AltItemGroup', 'count'),
-                        Perfect_Match=('Status', lambda x: (x == '✅ Match').sum()),
-                        Qty_Mismatch=('Status', lambda x: (x == '⚠️ Qty Mismatch').sum()),
-                        Desig_Mismatch=('Status', lambda x: (x == '⚠️ Desig Mismatch').sum()),
-                        Missing_Mapping=('Status', lambda x: (x == '⚠️ Missing ZN Mapping').sum()),
-                        ZN_Blank=('Status', lambda x: (x == '⚠️ ZN Article Blank').sum()),
+                        Perfect_Match=('Status', lambda x: (x == STATUS_MATCH).sum()),
+                        Qty_Mismatch=('Status', lambda x: (x == STATUS_QTY).sum()),
+                        Desig_Mismatch=('Status', lambda x: (x == STATUS_DESIG).sum()),
+                        Desc_Different=('Desc_Check', lambda x: (x == '⚠️ Different').sum()),
+                        Missing_Mapping=('Status', lambda x: (x == STATUS_MISSING_MAPPING).sum()),
+                        ZN_Not_Update=('Status', lambda x: (x == STATUS_ZN_NOT_UPDATE).sum()),
                         Missing_Items=('Status', lambda x: x.str.contains('❌').sum())
                     ).reset_index()
 
@@ -351,8 +463,9 @@ if uploaded_file:
                             "Perfect_Match": st.column_config.NumberColumn("✅ Match", width="small"),
                             "Qty_Mismatch": st.column_config.NumberColumn("⚠️ Qty Mismatch", width="small"),
                             "Desig_Mismatch": st.column_config.NumberColumn("⚠️ Desig Mismatch", width="small"),
+                            "Desc_Different": st.column_config.NumberColumn("🔤 Desc Different", width="small"),
                             "Missing_Mapping": st.column_config.NumberColumn("⚠️ Missing Mapping", width="small"),
-                            "ZN_Blank": st.column_config.NumberColumn("⚠️ ZN Blank", width="small"),
+                            "ZN_Not_Update": st.column_config.NumberColumn("⚠️ ZN BOM not update", width="small"),
                             "Missing_Items": st.column_config.NumberColumn("❌ Missing", width="small"),
                         }
                     )
@@ -369,24 +482,13 @@ if uploaded_file:
 
                     display_df = df_web.copy()
                     if show_only_issues:
-                        display_df = display_df[display_df['Status'] != '✅ Match']
+                        display_df = display_df[display_df['Status'] != STATUS_MATCH]
 
                     st.dataframe(
-                        display_df.style.apply(highlight_rows, axis=1).format(precision=3), 
-                        use_container_width=True, 
+                        display_df.style.apply(highlight_rows, axis=1).format(precision=3),
+                        use_container_width=True,
                         height=500,
-                        column_config={
-                            "BCM FG": st.column_config.TextColumn("BCM FG", width="small"),
-                            "AltItemGroup": st.column_config.TextColumn("AltItemGroup", width="small"),
-                            "BCM_Designator": st.column_config.TextColumn("BCM_Designator", width="medium"),
-                            "Zollner_Designator": st.column_config.TextColumn("Zollner_Designator", width="medium"),
-                            "BCM_Articles": st.column_config.TextColumn("BCM_Articles", width="medium"),
-                            "Zollner_Articles": st.column_config.TextColumn("Zollner_Articles", width="medium"),
-                            "Qty_BCM": st.column_config.NumberColumn("Qty_BCM", width="small"),
-                            "Qty_Zollner": st.column_config.NumberColumn("Qty_Zollner", width="small"),
-                            "Status": st.column_config.TextColumn("Status", width="medium"),
-                            "Remark": st.column_config.TextColumn("Remark", width="large"),
-                        }
+                        column_config=table_column_config
                     )
 
                     output = io.BytesIO()
@@ -405,7 +507,7 @@ if uploaded_file:
 
                 with tab3:
                     st.markdown("### 🔍 Interactive Issue Inspector")
-                    issues_only_df = df_web[df_web['Status'] != '✅ Match'].copy()
+                    issues_only_df = df_web[df_web['Status'] != STATUS_MATCH].copy()
 
                     if not issues_only_df.empty:
                         status_filter = st.multiselect(
@@ -416,21 +518,10 @@ if uploaded_file:
 
                         filtered_issues = issues_only_df[issues_only_df['Status'].isin(status_filter)]
                         st.dataframe(
-                            filtered_issues.style.apply(highlight_rows, axis=1).format(precision=3), 
+                            filtered_issues.style.apply(highlight_rows, axis=1).format(precision=3),
                             use_container_width=True,
                             height=500,
-                            column_config={
-                                "BCM FG": st.column_config.TextColumn("BCM FG", width="small"),
-                                "AltItemGroup": st.column_config.TextColumn("AltItemGroup", width="small"),
-                                "BCM_Designator": st.column_config.TextColumn("BCM_Designator", width="medium"),
-                                "Zollner_Designator": st.column_config.TextColumn("Zollner_Designator", width="medium"),
-                                "BCM_Articles": st.column_config.TextColumn("BCM_Articles", width="medium"),
-                                "Zollner_Articles": st.column_config.TextColumn("Zollner_Articles", width="medium"),
-                                "Qty_BCM": st.column_config.NumberColumn("Qty_BCM", width="small"),
-                                "Qty_Zollner": st.column_config.NumberColumn("Qty_Zollner", width="small"),
-                                "Status": st.column_config.TextColumn("Status", width="medium"),
-                                "Remark": st.column_config.TextColumn("Remark", width="large"),
-                            }
+                            column_config=table_column_config
                         )
                     else:
                         st.balloons()
